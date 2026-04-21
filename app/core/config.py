@@ -1,0 +1,55 @@
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = "Estore API"
+    app_version: str = "0.1.0"
+    app_env: str = "development"
+    release: str = "local"
+    commit_sha: str = "dev"
+    instance_name: str = "estore-api"
+    debug: bool = False
+
+    api_v1_prefix: str = "/api/v1"
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
+    database_url: str = "postgresql+asyncpg://estore:estore@localhost:5432/estore"
+    redis_url: str = "redis://localhost:6379/0"
+
+    jwt_secret: str = "change-me"
+    jwt_algorithm: str = "HS256"
+    access_token_ttl_min: int = 15
+    refresh_token_ttl_days: int = 30
+    access_cookie_name: str = "access_token"
+    refresh_cookie_name: str = "refresh_token"
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_domain: str | None = None
+
+    paystack_secret_key: str = ""
+    paystack_webhook_secret: str = ""
+    paystack_base_url: str = "https://api.paystack.co"
+    paystack_callback_url: str | None = None
+    paystack_currency: str = "KES"
+    paystack_webhook_max_age_seconds: int = 900
+
+    auth_rate_limit_max_requests: int = 10
+    auth_rate_limit_window_seconds: int = 60
+    webhook_rate_limit_max_requests: int = 60
+    webhook_rate_limit_window_seconds: int = 60
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
