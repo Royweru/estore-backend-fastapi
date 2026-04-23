@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps.auth import get_current_admin
 from app.db.session import get_db_session
-from app.models import Category, Image, Product, Size, User
+from app.models import Category, Image, Product, Size, User, Inventory, Review
 
 router = APIRouter()
 
@@ -61,6 +61,7 @@ def _product_out(product: Product) -> dict[str, Any]:
         "isFeatured": product.is_featured,
         "isArchived": product.is_archived,
         "images": [{"id": image.id, "url": image.url} for image in product.images],
+        "inventory": {"id": product.inventory.id, "quantity": product.inventory.quantity} if product.inventory else None,
     }
 
 
@@ -245,7 +246,7 @@ async def list_products(
 
     rows = await session.execute(
         select(Product)
-        .options(selectinload(Product.images))
+        .options(selectinload(Product.images), selectinload(Product.inventory))
         .order_by(Product.created_at.desc())
         .offset(start)
         .limit(limit)
@@ -262,7 +263,7 @@ async def get_product(
     _: User = Depends(get_current_admin),
 ) -> dict[str, Any]:
     result = await session.execute(
-        select(Product).where(Product.id == product_id).options(selectinload(Product.images))
+        select(Product).where(Product.id == product_id).options(selectinload(Product.images), selectinload(Product.inventory))
     )
     product = result.scalars().unique().first()
     if product is None:
@@ -298,6 +299,10 @@ async def create_product(
     session.add(product)
     await session.flush()
 
+    # Create default inventory
+    inventory = Inventory(product_id=product.id, quantity=0)
+    session.add(inventory)
+
     images = payload.get("images", [])
     if isinstance(images, list):
         for image in images:
@@ -306,7 +311,7 @@ async def create_product(
 
     await session.commit()
     await session.refresh(product)
-    await session.refresh(product, attribute_names=["images"])
+    await session.refresh(product, attribute_names=["images", "inventory"])
     return _product_out(product)
 
 
@@ -318,7 +323,7 @@ async def update_product(
     _: User = Depends(get_current_admin),
 ) -> dict[str, Any]:
     result = await session.execute(
-        select(Product).where(Product.id == product_id).options(selectinload(Product.images))
+        select(Product).where(Product.id == product_id).options(selectinload(Product.images), selectinload(Product.inventory))
     )
     product = result.scalars().unique().first()
     if product is None:
@@ -344,7 +349,7 @@ async def update_product(
 
     await session.commit()
     refreshed = await session.execute(
-        select(Product).where(Product.id == product_id).options(selectinload(Product.images))
+        select(Product).where(Product.id == product_id).options(selectinload(Product.images), selectinload(Product.inventory))
     )
     updated = refreshed.scalars().unique().first()
     if updated is None:
@@ -364,3 +369,151 @@ async def delete_product(
     await session.delete(product)
     await session.commit()
     return {"id": product_id}
+
+
+@router.post("/inventory")
+async def create_or_update_inventory(
+    payload: dict[str, Any],
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> dict[str, Any]:
+    product_id = payload.get("product_id")
+    quantity = payload.get("quantity", 0)
+
+    if not product_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="product_id is required")
+
+    product = await session.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+
+    result = await session.execute(select(Inventory).where(Inventory.product_id == product_id))
+    inventory = result.scalars().first()
+
+    if inventory:
+        inventory.quantity = int(quantity)
+    else:
+        inventory = Inventory(product_id=product_id, quantity=int(quantity))
+        session.add(inventory)
+
+    await session.commit()
+    await session.refresh(inventory)
+    return {"id": inventory.id, "product_id": inventory.product_id, "quantity": inventory.quantity}
+
+
+@router.put("/inventory/{inventory_id}")
+async def update_inventory(
+    inventory_id: str,
+    payload: dict[str, Any],
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> dict[str, Any]:
+    inventory = await session.get(Inventory, inventory_id)
+    if not inventory:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventory not found")
+
+    quantity = payload.get("quantity")
+    if quantity is not None:
+        inventory.quantity = int(quantity)
+
+    await session.commit()
+    await session.refresh(inventory)
+    return {"id": inventory.id, "product_id": inventory.product_id, "quantity": inventory.quantity}
+
+
+@router.get("/reviews")
+async def list_reviews(
+    response: Response,
+    range: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> list[dict[str, Any]]:
+    total = int((await session.execute(select(func.count(Review.id)))).scalar_one())
+    start, end = _parse_range(range)
+    limit = (end - start) + 1
+
+    rows = await session.execute(
+        select(Review)
+        .order_by(Review.created_at.desc())
+        .offset(start)
+        .limit(limit)
+    )
+
+    await _set_total_headers(response, total)
+    return [
+        {
+            "id": r.id,
+            "product_id": r.product_id,
+            "user_id": r.user_id,
+            "rating": r.rating,
+            "comment": r.comment,
+            "is_approved": r.is_approved,
+            "created_at": r.created_at,
+        }
+        for r in rows.scalars().all()
+    ]
+
+
+@router.get("/reviews/{review_id}")
+async def get_review(
+    review_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> dict[str, Any]:
+    review = await session.get(Review, review_id)
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+    return {
+        "id": review.id,
+        "product_id": review.product_id,
+        "user_id": review.user_id,
+        "rating": review.rating,
+        "comment": review.comment,
+        "is_approved": review.is_approved,
+        "created_at": review.created_at,
+    }
+
+
+@router.put("/reviews/{review_id}")
+async def update_review(
+    review_id: str,
+    payload: dict[str, Any],
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> dict[str, Any]:
+    review = await session.get(Review, review_id)
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+
+    if "is_approved" in payload:
+        review.is_approved = bool(payload["is_approved"])
+    if "comment" in payload:
+        review.comment = str(payload["comment"])
+    if "rating" in payload:
+        review.rating = int(payload["rating"])
+
+    await session.commit()
+    await session.refresh(review)
+    return {
+        "id": review.id,
+        "product_id": review.product_id,
+        "user_id": review.user_id,
+        "rating": review.rating,
+        "comment": review.comment,
+        "is_approved": review.is_approved,
+        "created_at": review.created_at,
+    }
+
+
+@router.delete("/reviews/{review_id}")
+async def delete_review(
+    review_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    _: User = Depends(get_current_admin),
+) -> dict[str, Any]:
+    review = await session.get(Review, review_id)
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+    await session.delete(review)
+    await session.commit()
+    return {"id": review_id}

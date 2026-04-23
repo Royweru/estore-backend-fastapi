@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps.auth import get_current_admin, get_current_user
@@ -23,6 +23,11 @@ from app.services.orders import (
 )
 
 router = APIRouter()
+
+
+async def _set_total_headers(response: Response, total: int) -> None:
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
 
 
 @router.get("/orders", response_model=OrderListResponse)
@@ -66,21 +71,17 @@ async def get_my_payment(
     return PaymentOut.model_validate(payment)
 
 
-@router.get("/admin/orders", response_model=OrderListResponse)
+@router.get("/admin/orders", response_model=list[OrderOut])
 async def list_orders_as_admin(
+    response: Response,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
     _: User = Depends(get_current_admin),
-) -> OrderListResponse:
+) -> list[OrderOut]:
     result = await list_orders_admin(session, page=page, page_size=page_size)
-    return OrderListResponse(
-        items=[OrderOut.model_validate(item) for item in result["items"]],
-        total=result["total"],
-        page=result["page"],
-        page_size=result["page_size"],
-        total_pages=result["total_pages"],
-    )
+    await _set_total_headers(response, result["total"])
+    return [OrderOut.model_validate(item) for item in result["items"]]
 
 
 @router.get("/admin/orders/{order_id}", response_model=OrderDetailOut)
@@ -95,18 +96,14 @@ async def get_order_as_admin(
     return OrderDetailOut.model_validate(order)
 
 
-@router.get("/admin/payments", response_model=PaymentListResponse)
+@router.get("/admin/payments", response_model=list[PaymentOut])
 async def list_payments_as_admin(
+    response: Response,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
     _: User = Depends(get_current_admin),
-) -> PaymentListResponse:
+) -> list[PaymentOut]:
     result = await list_payments_admin(session, page=page, page_size=page_size)
-    return PaymentListResponse(
-        items=[PaymentOut.model_validate(item) for item in result["items"]],
-        total=result["total"],
-        page=result["page"],
-        page_size=result["page_size"],
-        total_pages=result["total_pages"],
-    )
+    await _set_total_headers(response, result["total"])
+    return [PaymentOut.model_validate(item) for item in result["items"]]

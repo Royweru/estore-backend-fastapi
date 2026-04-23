@@ -43,6 +43,38 @@ class ImageOut(BaseModel):
     updated_at: datetime
 
 
+class InventoryCreate(BaseModel):
+    quantity: int = Field(default=0, ge=0)
+
+
+class InventoryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    product_id: str
+    quantity: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReviewCreate(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: str | None = None
+
+
+class ReviewOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    product_id: str
+    user_id: str
+    rating: int
+    comment: str | None
+    is_approved: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class ProductOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -57,9 +89,11 @@ class ProductOut(BaseModel):
     is_archived: bool
     created_at: datetime
     updated_at: datetime
-    category: CategoryOut
-    size: SizeOut
-    images: list[ImageOut]
+    category: CategoryOut | None = None
+    size: SizeOut | None = None
+    images: list[ImageOut] = []
+    inventory: InventoryOut | None = None
+    average_rating: float | None = None
 
     @field_serializer("price")
     def serialize_price(self, value: Decimal) -> float:

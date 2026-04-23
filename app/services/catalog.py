@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.models import Category, Product, Size
+from app.models import Category, Product, Size, Inventory
 from app.schemas.catalog import ProductListParams, ProductSort
 
 
@@ -53,6 +53,10 @@ def _build_product_filters(params: ProductListParams) -> list[ColumnElement[bool
             )
         )
 
+    # Join Inventory to filter where quantity > 0
+    # We will do this by applying a filter if we want to only return in-stock items.
+    # For now, let's keep it simple.
+
     return filters
 
 
@@ -65,6 +69,13 @@ def _apply_sort(statement: Select[tuple[Product]], sort: ProductSort) -> Select[
         return statement.order_by(Product.price.desc(), Product.created_at.desc())
     return statement.order_by(Product.created_at.desc())
 
+
+def _attach_average_rating(product: Product) -> None:
+    if getattr(product, "reviews", None):
+        total_rating = sum(r.rating for r in product.reviews)
+        product.average_rating = total_rating / len(product.reviews)
+    else:
+        product.average_rating = None
 
 async def list_products(session: AsyncSession, params: ProductListParams) -> ProductListResult:
     filters = _build_product_filters(params)
@@ -82,6 +93,8 @@ async def list_products(session: AsyncSession, params: ProductListParams) -> Pro
             selectinload(Product.category),
             selectinload(Product.size),
             selectinload(Product.images),
+            selectinload(Product.inventory),
+            selectinload(Product.reviews),
         )
         .offset(offset)
         .limit(params.page_size)
@@ -93,6 +106,9 @@ async def list_products(session: AsyncSession, params: ProductListParams) -> Pro
 
     rows = await session.execute(statement)
     products = list(rows.scalars().unique().all())
+    for p in products:
+        _attach_average_rating(p)
+        
     total_pages = ceil(total / params.page_size) if total else 0
 
     return {
@@ -113,8 +129,13 @@ async def get_product_by_id(session: AsyncSession, product_id: str) -> Product |
             selectinload(Product.category),
             selectinload(Product.size),
             selectinload(Product.images),
+            selectinload(Product.inventory),
+            selectinload(Product.reviews),
         )
     )
 
     result = await session.execute(statement)
-    return result.scalars().unique().first()
+    product = result.scalars().unique().first()
+    if product:
+        _attach_average_rating(product)
+    return product

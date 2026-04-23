@@ -19,6 +19,8 @@ from app.models import (
     PaymentEvent,
     PaymentStatus,
     User,
+    Product,
+    Inventory,
 )
 from app.services.cart import calculate_cart_total
 from app.services.paystack import initialize_transaction
@@ -28,7 +30,11 @@ async def _get_cart_with_items(session: AsyncSession, user_id: str) -> Cart | No
     statement = (
         select(Cart)
         .where(Cart.user_id == user_id)
-        .options(selectinload(Cart.items).selectinload(CartItem.product))
+        .options(
+            selectinload(Cart.items)
+            .selectinload(CartItem.product)
+            .selectinload(Product.inventory)
+        )
     )
     result = await session.execute(statement)
     return result.scalars().unique().first()
@@ -42,6 +48,12 @@ async def initialize_checkout(session: AsyncSession, user: User) -> tuple[Order,
     total_amount = calculate_cart_total(cart)
     if total_amount <= Decimal("0"):
         raise ValueError("Cart total is invalid")
+
+    # Inventory check
+    for item in cart.items:
+        product_inventory = item.product.inventory
+        if not product_inventory or product_inventory.quantity < item.quantity:
+            raise ValueError(f"Not enough stock for product: {item.product.name}. Available: {product_inventory.quantity if product_inventory else 0}")
 
     order = Order(
         user_id=user.id,
@@ -109,10 +121,22 @@ async def process_paystack_webhook(
         if payment.status != PaymentStatus.successful:
             payment.status = PaymentStatus.successful
             payment.paid_at = datetime.now(UTC)
-        order_result = await session.execute(select(Order).where(Order.id == payment.order_id))
+            
+        order_result = await session.execute(
+            select(Order).where(Order.id == payment.order_id).options(selectinload(Order.items))
+        )
         order = order_result.scalar_one_or_none()
-        if order is not None:
+        
+        if order is not None and order.status != OrderStatus.paid:
             order.status = OrderStatus.paid
+            
+            # Decrement inventory upon successful payment
+            for item in order.items:
+                inv_result = await session.execute(select(Inventory).where(Inventory.product_id == item.product_id))
+                inventory = inv_result.scalar_one_or_none()
+                if inventory:
+                    inventory.quantity = max(0, inventory.quantity - item.quantity)
+            
     elif event_type == "charge.failed":
         if payment.status != PaymentStatus.successful:
             payment.status = PaymentStatus.failed

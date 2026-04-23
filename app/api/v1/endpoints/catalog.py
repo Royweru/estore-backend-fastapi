@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.cache.redis import get_cached_json, set_cached_json
 from app.db.session import get_db_session
+from app.api.deps.auth import get_current_user
+from app.models import Product, Review, Order, OrderItem, OrderStatus, User
 from app.schemas.catalog import (
     CategoryOut,
     ProductListParams,
@@ -12,6 +16,8 @@ from app.schemas.catalog import (
     ProductOut,
     ProductSort,
     SizeOut,
+    ReviewCreate,
+    ReviewOut,
 )
 from app.services.catalog import (
     ProductListResult,
@@ -122,3 +128,84 @@ async def get_product(product_id: str, session: AsyncSession = Depends(get_db_se
         ttl_seconds=PRODUCT_DETAIL_CACHE_TTL_SECONDS,
     )
     return response
+
+
+@router.get("/products/{product_id}/reviews", response_model=list[ReviewOut])
+async def get_product_reviews(
+    product_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[ReviewOut]:
+    offset = (page - 1) * page_size
+    statement = (
+        select(Review)
+        .where(Review.product_id == product_id, Review.is_approved.is_(True))
+        .order_by(Review.created_at.desc())
+        .offset(offset)
+        .limit(page_size)
+    )
+    result = await session.execute(statement)
+    reviews = result.scalars().all()
+    return [ReviewOut.model_validate(r) for r in reviews]
+
+
+@router.post("/products/{product_id}/reviews", response_model=ReviewOut, status_code=status.HTTP_201_CREATED)
+async def create_product_review(
+    product_id: str,
+    payload: ReviewCreate,
+    session: AsyncSession = Depends(get_db_session),
+    user: User = Depends(get_current_user),
+) -> ReviewOut:
+    # 1. Verify the product exists
+    product = await get_product_by_id(session, product_id)
+    if product is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+
+    # 2. Verify the user has purchased the item (Verified Purchase)
+    purchase_check_stmt = (
+        select(OrderItem.id)
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(
+            Order.user_id == user.id,
+            Order.status == OrderStatus.paid,
+            OrderItem.product_id == product_id,
+        )
+        .limit(1)
+    )
+    purchase_result = await session.execute(purchase_check_stmt)
+    if purchase_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, 
+            detail="You can only review products you have purchased."
+        )
+
+    # 3. Check if user already reviewed this product
+    existing_review_stmt = select(Review.id).where(
+        Review.product_id == product_id, 
+        Review.user_id == user.id
+    ).limit(1)
+    existing_result = await session.execute(existing_review_stmt)
+    if existing_result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, 
+            detail="You have already reviewed this product."
+        )
+
+    # 4. Create the review
+    review = Review(
+        product_id=product_id,
+        user_id=user.id,
+        rating=payload.rating,
+        comment=payload.comment,
+        is_approved=True,  # Default to true, or False if you want admin moderation
+    )
+    session.add(review)
+    await session.commit()
+    await session.refresh(review)
+
+    # Clear product cache so the new rating shows up immediately
+    cache_key = f"catalog:product:{product_id}"
+    await set_cached_json(cache_key, None, ttl_seconds=1)
+
+    return ReviewOut.model_validate(review)

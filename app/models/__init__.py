@@ -1,7 +1,7 @@
 """ORM models package."""
 
 from app.models.auth import RefreshToken, User, UserRole
-from app.models.catalog import Category, Image, Product, Size
+from app.models.catalog import Category, Image, Inventory, Product, Review, Size
 from app.models.commerce import (
     Cart,
     CartItem,
@@ -18,6 +18,7 @@ __all__ = [
     "CartItem",
     "Category",
     "Image",
+    "Inventory",
     "Order",
     "OrderItem",
     "OrderStatus",
@@ -26,6 +27,7 @@ __all__ = [
     "PaymentStatus",
     "Product",
     "RefreshToken",
+    "Review",
     "Size",
     "User",
     "UserRole",
