@@ -118,6 +118,6 @@ def test_admin_orders_list_success(monkeypatch) -> None:
     response = client.get("/api/v1/admin/orders")
 
     assert response.status_code == 200
-    assert response.json()["items"][0]["id"] == "order_admin"
+    assert response.json()[0]["id"] == "order_admin"
 
     app.dependency_overrides.clear()

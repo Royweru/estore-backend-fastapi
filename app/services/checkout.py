@@ -40,6 +40,30 @@ async def _get_cart_with_items(session: AsyncSession, user_id: str) -> Cart | No
     return result.scalars().unique().first()
 
 
+async def _reconcile_cart_after_paid_order(
+    session: AsyncSession,
+    user_id: str,
+    order_items: list[OrderItem],
+) -> None:
+    """Remove only purchased quantities from the active cart after payment success."""
+    cart_result = await session.execute(
+        select(Cart).where(Cart.user_id == user_id).options(selectinload(Cart.items))
+    )
+    cart = cart_result.scalar_one_or_none()
+    if cart is None:
+        return
+
+    by_product: dict[str, CartItem] = {item.product_id: item for item in cart.items}
+    for ordered in order_items:
+        cart_item = by_product.get(ordered.product_id)
+        if cart_item is None:
+            continue
+        if cart_item.quantity <= ordered.quantity:
+            await session.delete(cart_item)
+            continue
+        cart_item.quantity -= ordered.quantity
+
+
 async def initialize_checkout(session: AsyncSession, user: User) -> tuple[Order, Payment]:
     cart = await _get_cart_with_items(session, user.id)
     if cart is None or len(cart.items) == 0:
@@ -86,9 +110,6 @@ async def initialize_checkout(session: AsyncSession, user: User) -> tuple[Order,
     )
     session.add(payment)
 
-    for item in list(cart.items):
-        await session.delete(item)
-
     await session.commit()
     await session.refresh(order)
     await session.refresh(payment)
@@ -121,22 +142,23 @@ async def process_paystack_webhook(
         if payment.status != PaymentStatus.successful:
             payment.status = PaymentStatus.successful
             payment.paid_at = datetime.now(UTC)
-            
+
         order_result = await session.execute(
             select(Order).where(Order.id == payment.order_id).options(selectinload(Order.items))
         )
         order = order_result.scalar_one_or_none()
-        
+
         if order is not None and order.status != OrderStatus.paid:
             order.status = OrderStatus.paid
-            
+
             # Decrement inventory upon successful payment
             for item in order.items:
                 inv_result = await session.execute(select(Inventory).where(Inventory.product_id == item.product_id))
                 inventory = inv_result.scalar_one_or_none()
                 if inventory:
                     inventory.quantity = max(0, inventory.quantity - item.quantity)
-            
+            await _reconcile_cart_after_paid_order(session, order.user_id, order.items)
+
     elif event_type == "charge.failed":
         if payment.status != PaymentStatus.successful:
             payment.status = PaymentStatus.failed

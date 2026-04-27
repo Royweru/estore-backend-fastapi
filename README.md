@@ -85,6 +85,12 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - `POST /api/v1/checkout/initialize`
 - `POST /api/v1/payments/webhooks/paystack`
 
+### Checkout Cart Behavior
+
+- `POST /api/v1/checkout/initialize` creates pending order/payment but does not clear cart.
+- Cart reconciliation happens after confirmed `charge.success` webhook processing.
+- Webhook processing remains idempotent via `payment_events.event_key`.
+
 ## Orders and Payments Visibility
 
 - `GET /api/v1/orders`
