@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
 import orjson
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
+from app.core.metrics import observe_pending_checkout_age
 from app.models import (
     Cart,
     CartItem,
@@ -26,7 +29,7 @@ from app.services.cart import calculate_cart_total
 from app.services.paystack import initialize_transaction
 
 
-async def _get_cart_with_items(session: AsyncSession, user_id: str) -> Cart | None:
+async def _get_cart_with_items(session: AsyncSession, user_id: str, *, for_update: bool = False) -> Cart | None:
     statement = (
         select(Cart)
         .where(Cart.user_id == user_id)
@@ -36,8 +39,63 @@ async def _get_cart_with_items(session: AsyncSession, user_id: str) -> Cart | No
             .selectinload(Product.inventory)
         )
     )
+    if for_update:
+        statement = statement.with_for_update()
     result = await session.execute(statement)
     return result.scalars().unique().first()
+
+
+def _pending_cutoff() -> datetime:
+    settings = get_settings()
+    return datetime.now(UTC) - timedelta(minutes=settings.checkout_pending_expiry_minutes)
+
+
+async def _expire_stale_pending_checkouts(session: AsyncSession, user_id: str) -> int:
+    cutoff = _pending_cutoff()
+    statement = (
+        select(Order)
+        .join(Order.payment)
+        .where(
+            Order.user_id == user_id,
+            Order.status == OrderStatus.pending,
+            Payment.status == PaymentStatus.pending,
+            Payment.created_at < cutoff,
+        )
+        .options(selectinload(Order.payment))
+        .with_for_update()
+    )
+    result = await session.execute(statement)
+    stale_orders = list(result.scalars().unique().all())
+
+    for order in stale_orders:
+        order.status = OrderStatus.cancelled
+        if order.payment is not None and order.payment.status == PaymentStatus.pending:
+            order.payment.status = PaymentStatus.failed
+
+    return len(stale_orders)
+
+
+async def _get_active_pending_checkout(session: AsyncSession, user_id: str) -> tuple[Order, Payment] | None:
+    cutoff = _pending_cutoff()
+    statement = (
+        select(Order)
+        .join(Order.payment)
+        .where(
+            Order.user_id == user_id,
+            Order.status == OrderStatus.pending,
+            Payment.status == PaymentStatus.pending,
+            Payment.created_at >= cutoff,
+        )
+        .options(selectinload(Order.payment))
+        .order_by(Order.created_at.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    result = await session.execute(statement)
+    active_order = result.scalars().unique().first()
+    if active_order is None or active_order.payment is None:
+        return None
+    return active_order, active_order.payment
 
 
 async def _reconcile_cart_after_paid_order(
@@ -65,9 +123,19 @@ async def _reconcile_cart_after_paid_order(
 
 
 async def initialize_checkout(session: AsyncSession, user: User) -> tuple[Order, Payment]:
-    cart = await _get_cart_with_items(session, user.id)
+    cart = await _get_cart_with_items(session, user.id, for_update=True)
     if cart is None or len(cart.items) == 0:
         raise ValueError("Cart is empty")
+
+    await _expire_stale_pending_checkouts(session, user.id)
+    active_pending = await _get_active_pending_checkout(session, user.id)
+    if active_pending is not None:
+        order, payment = active_pending
+        if payment.created_at is not None:
+            pending_age_seconds = (datetime.now(UTC) - payment.created_at).total_seconds()
+            observe_pending_checkout_age(pending_age_seconds)
+        await session.commit()
+        return order, payment
 
     total_amount = calculate_cart_total(cart)
     if total_amount <= Decimal("0"):
@@ -113,6 +181,7 @@ async def initialize_checkout(session: AsyncSession, user: User) -> tuple[Order,
     await session.commit()
     await session.refresh(order)
     await session.refresh(payment)
+    observe_pending_checkout_age(0.0)
     return order, payment
 
 
@@ -133,7 +202,7 @@ async def process_paystack_webhook(
     if not isinstance(reference, str):
         raise ValueError("Missing payment reference")
 
-    payment_result = await session.execute(select(Payment).where(Payment.reference == reference))
+    payment_result = await session.execute(select(Payment).where(Payment.reference == reference).with_for_update())
     payment = payment_result.scalar_one_or_none()
     if payment is None:
         raise ValueError("Payment not found")
@@ -144,7 +213,7 @@ async def process_paystack_webhook(
             payment.paid_at = datetime.now(UTC)
 
         order_result = await session.execute(
-            select(Order).where(Order.id == payment.order_id).options(selectinload(Order.items))
+            select(Order).where(Order.id == payment.order_id).options(selectinload(Order.items)).with_for_update()
         )
         order = order_result.scalar_one_or_none()
 
@@ -153,7 +222,9 @@ async def process_paystack_webhook(
 
             # Decrement inventory upon successful payment
             for item in order.items:
-                inv_result = await session.execute(select(Inventory).where(Inventory.product_id == item.product_id))
+                inv_result = await session.execute(
+                    select(Inventory).where(Inventory.product_id == item.product_id).with_for_update()
+                )
                 inventory = inv_result.scalar_one_or_none()
                 if inventory:
                     inventory.quantity = max(0, inventory.quantity - item.quantity)
@@ -170,5 +241,12 @@ async def process_paystack_webhook(
         payload=orjson.dumps(payload).decode("utf-8"),
     )
     session.add(event)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        duplicate = await session.execute(select(PaymentEvent).where(PaymentEvent.event_key == event_key))
+        if duplicate.scalar_one_or_none() is not None:
+            return False
+        raise
     return True

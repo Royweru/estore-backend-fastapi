@@ -88,6 +88,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ### Checkout Cart Behavior
 
 - `POST /api/v1/checkout/initialize` creates pending order/payment but does not clear cart.
+- `POST /api/v1/checkout/initialize` supports `Idempotency-Key` for safe client retries.
+- Pending checkout sessions are reused while fresh and stale pending sessions are auto-cancelled.
 - Cart reconciliation happens after confirmed `charge.success` webhook processing.
 - Webhook processing remains idempotent via `payment_events.event_key`.
 
@@ -105,7 +107,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - Standardized API error envelope with request id for all non-2xx responses.
 - Redis-backed rate limiting on auth and Paystack webhook endpoints.
 - Webhook freshness check (`PAYSTACK_WEBHOOK_MAX_AGE_SECONDS`) to reject stale events.
-- Prometheus metrics for request count and latency.
+- Optional CSRF enforcement (`CSRF_ENFORCE=true`) with double-submit token header/cookie.
+- Runtime config validation blocks weak JWT secrets and wildcard CORS in non-development envs.
+- Prometheus metrics for request count/latency, checkout initialize outcomes, pending checkout age, and payment webhooks.
 - Readiness endpoint now returns `503` when dependencies are degraded.
 
 ### Product Query Parameters
@@ -130,6 +134,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 - `make migrate-down`
 - `make backup-db`
 - `make restore-db BACKUP_FILE=...`
+- `make openapi-export`
+- `make openapi-check`
 
 ## Operations
 

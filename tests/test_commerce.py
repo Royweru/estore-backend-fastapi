@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
@@ -65,6 +66,49 @@ def test_checkout_initialize_success(monkeypatch) -> None:
     assert payload["payment_reference"] == "ref_1"
 
     app.dependency_overrides.clear()
+
+
+def test_checkout_initialize_idempotency_cache_hit(monkeypatch) -> None:
+    from app.api.v1.endpoints import commerce
+
+    user = _fake_user()
+
+    async def _fake_current_user():
+        return user
+
+    initialize_mock = AsyncMock()
+    monkeypatch.setattr(commerce, "initialize_checkout", initialize_mock)
+    monkeypatch.setattr(
+        commerce,
+        "get_cached_json",
+        AsyncMock(
+            return_value={
+                "order_id": "order_cached",
+                "payment_reference": "ref_cached",
+                "authorization_url": "https://paystack.example/authorize",
+                "access_code": "code_cached",
+                "amount": 2500.0,
+                "currency": "KES",
+            }
+        ),
+    )
+
+    app.dependency_overrides[get_current_user] = _fake_current_user
+    app.dependency_overrides[get_db_session] = _fake_db_session
+
+    try:
+        client = TestClient(app)
+        response = client.post(
+            "/api/v1/checkout/initialize",
+            headers={"Idempotency-Key": "checkout-key-1"},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["order_id"] == "order_cached"
+        assert payload["payment_reference"] == "ref_cached"
+        initialize_mock.assert_not_awaited()
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_paystack_webhook_invalid_signature() -> None:

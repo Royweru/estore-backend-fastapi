@@ -1,4 +1,4 @@
-.PHONY: run install-dev lint format typecheck test migrate-up migrate-down backup-db restore-db
+.PHONY: run install-dev lint format typecheck test migrate-up migrate-down backup-db restore-db openapi-export openapi-check
 
 run:
 	uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -32,3 +32,9 @@ backup-db:
 restore-db:
 	test -n "$(BACKUP_FILE)"
 	docker compose exec -T db psql -U estore -d estore < $(BACKUP_FILE)
+
+openapi-export:
+	python scripts/export_openapi.py
+
+openapi-check:
+	python scripts/check_openapi_sync.py

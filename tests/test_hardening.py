@@ -1,7 +1,9 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import Settings
 from app.main import app
 
 
@@ -66,3 +68,34 @@ def test_webhook_rejects_stale_event(monkeypatch) -> None:
     payload = response.json()
     assert payload["error"]["message"] == "Stale webhook event"
     assert payload["error"]["code"] == "BAD_REQUEST"
+
+
+def test_runtime_validation_rejects_weak_jwt_secret_in_production() -> None:
+    settings = Settings(
+        app_env="production",
+        jwt_secret="change-me",
+        cors_origins=["https://estore.example"],
+    )
+    with pytest.raises(ValueError, match="jwt_secret"):
+        settings.validate_runtime()
+
+
+def test_runtime_validation_rejects_wildcard_cors_in_production() -> None:
+    settings = Settings(
+        app_env="production",
+        jwt_secret="this_is_a_long_and_secure_secret_value_1234567890",
+        cors_origins=["*"],
+    )
+    with pytest.raises(ValueError, match="Wildcard cors_origins"):
+        settings.validate_runtime()
+
+
+def test_runtime_validation_allows_secure_production_settings() -> None:
+    settings = Settings(
+        app_env="production",
+        jwt_secret="this_is_a_long_and_secure_secret_value_1234567890",
+        cors_origins=["https://estore.example"],
+        cookie_secure=True,
+        cookie_samesite="none",
+    )
+    settings.validate_runtime()

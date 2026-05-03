@@ -5,7 +5,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps.auth import get_current_user
 from app.api.deps.rate_limit import webhook_rate_limit
+from app.cache.redis import get_cached_json, set_cached_json
 from app.core.config import get_settings
+from app.core.metrics import observe_checkout_initialize, observe_payment_webhook
+from app.core.middleware import bind_request_context
 from app.db.session import get_db_session
 from app.models import Cart, User
 from app.schemas.commerce import (
@@ -30,6 +33,10 @@ from app.services.paystack import (
 )
 
 router = APIRouter()
+
+
+def _checkout_idempotency_cache_key(user_id: str, idempotency_key: str) -> str:
+    return f"checkout:init:{user_id}:{idempotency_key}"
 
 
 def _cart_response(cart: Cart) -> CartOut:
@@ -103,17 +110,41 @@ async def delete_cart_items(
 
 @router.post("/checkout/initialize", response_model=CheckoutInitializeResponse)
 async def checkout_initialize(
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
     user: User = Depends(get_current_user),
 ) -> CheckoutInitializeResponse:
+    idempotency_key = request.headers.get("Idempotency-Key")
+    bind_request_context(
+        request,
+        user_id=user.id,
+        idempotency_key=idempotency_key,
+    )
+
+    settings = get_settings()
+    cache_key = None
+    if idempotency_key:
+        cache_key = _checkout_idempotency_cache_key(user.id, idempotency_key)
+        cached_payload = await get_cached_json(cache_key)
+        if isinstance(cached_payload, dict):
+            observe_checkout_initialize("idempotent_hit")
+            return CheckoutInitializeResponse.model_validate(cached_payload)
+
     try:
         order, payment = await initialize_checkout(session, user)
     except ValueError as exc:
+        observe_checkout_initialize("validation_error")
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
+        observe_checkout_initialize("provider_unavailable")
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
-    return CheckoutInitializeResponse(
+    bind_request_context(
+        request,
+        order_id=order.id,
+        payment_reference=payment.reference,
+    )
+    payload = CheckoutInitializeResponse(
         order_id=order.id,
         payment_reference=payment.reference,
         authorization_url=payment.authorization_url or "",
@@ -121,6 +152,14 @@ async def checkout_initialize(
         amount=payment.amount,
         currency=payment.currency,
     )
+    if cache_key is not None:
+        await set_cached_json(
+            cache_key,
+            payload.model_dump(mode="json"),
+            settings.checkout_idempotency_ttl_seconds,
+        )
+    observe_checkout_initialize("success")
+    return payload
 
 
 @router.post("/payments/webhooks/paystack")
@@ -143,6 +182,14 @@ async def paystack_webhook(
     if not isinstance(event_type, str):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing event type")
 
+    payment_reference: str | None = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        reference = data.get("reference")
+        if isinstance(reference, str):
+            payment_reference = reference
+    bind_request_context(request, payment_reference=payment_reference)
+
     event_id = payload.get("id")
     if not isinstance(event_id, str | int):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing event key")
@@ -161,4 +208,5 @@ async def paystack_webhook(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    observe_payment_webhook(event_type, processed)
     return {"processed": processed}

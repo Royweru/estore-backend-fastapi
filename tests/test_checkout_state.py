@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -54,6 +55,8 @@ async def test_initialize_checkout_does_not_clear_cart(monkeypatch) -> None:
         }
 
     monkeypatch.setattr(checkout, "_get_cart_with_items", _fake_get_cart)
+    monkeypatch.setattr(checkout, "_expire_stale_pending_checkouts", AsyncMock(return_value=0))
+    monkeypatch.setattr(checkout, "_get_active_pending_checkout", AsyncMock(return_value=None))
     monkeypatch.setattr(checkout, "initialize_transaction", _fake_initialize_transaction)
 
     order, payment = await checkout.initialize_checkout(session, user)
@@ -63,6 +66,56 @@ async def test_initialize_checkout_does_not_clear_cart(monkeypatch) -> None:
     assert payment.reference == "pay_ref_1"
     assert len(cart.items) == 1
     session.delete.assert_not_called()
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_initialize_checkout_reuses_recent_pending_checkout(monkeypatch) -> None:
+    user = SimpleNamespace(id="user_1", email="user@example.com")
+    product = SimpleNamespace(
+        id="product_1",
+        name="Test Product",
+        price=Decimal("100.00"),
+        inventory=SimpleNamespace(quantity=5),
+    )
+    cart_item = SimpleNamespace(
+        id="item_1",
+        product_id="product_1",
+        quantity=2,
+        product=product,
+    )
+    cart = SimpleNamespace(id="cart_1", user_id=user.id, items=[cart_item])
+
+    order = SimpleNamespace(id="order_1")
+    payment = SimpleNamespace(
+        id="payment_1",
+        reference="pay_ref_1",
+        created_at=datetime.now(UTC),
+    )
+
+    session = SimpleNamespace(
+        add=Mock(),
+        flush=AsyncMock(),
+        commit=AsyncMock(),
+        refresh=AsyncMock(),
+        delete=AsyncMock(),
+    )
+
+    async def _fake_get_cart(*_, **__):
+        return cart
+
+    initialize_mock = AsyncMock()
+    monkeypatch.setattr(checkout, "_get_cart_with_items", _fake_get_cart)
+    monkeypatch.setattr(checkout, "_expire_stale_pending_checkouts", AsyncMock(return_value=0))
+    monkeypatch.setattr(checkout, "_get_active_pending_checkout", AsyncMock(return_value=(order, payment)))
+    monkeypatch.setattr(checkout, "initialize_transaction", initialize_mock)
+    monkeypatch.setattr(checkout, "observe_pending_checkout_age", Mock())
+
+    got_order, got_payment = await checkout.initialize_checkout(session, user)
+
+    assert got_order is order
+    assert got_payment is payment
+    initialize_mock.assert_not_awaited()
     session.commit.assert_awaited_once()
 
 

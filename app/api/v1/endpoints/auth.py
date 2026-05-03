@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -30,7 +31,11 @@ from app.services.auth import (
 router = APIRouter()
 
 
-def _set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+def _generate_csrf_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _set_auth_cookies(response: Response, access_token: str, refresh_token: str, csrf_token: str) -> None:
     settings = get_settings()
     response.set_cookie(
         key=settings.access_cookie_name,
@@ -52,12 +57,23 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
         domain=settings.cookie_domain,
         path="/",
     )
+    response.set_cookie(
+        key=settings.csrf_cookie_name,
+        value=csrf_token,
+        httponly=False,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        max_age=settings.refresh_token_ttl_days * 24 * 60 * 60,
+        domain=settings.cookie_domain,
+        path="/",
+    )
 
 
 def _clear_auth_cookies(response: Response) -> None:
     settings = get_settings()
     response.delete_cookie(settings.access_cookie_name, domain=settings.cookie_domain, path="/")
     response.delete_cookie(settings.refresh_cookie_name, domain=settings.cookie_domain, path="/")
+    response.delete_cookie(settings.csrf_cookie_name, domain=settings.cookie_domain, path="/")
 
 
 def _read_access_cookie(request: Request) -> str:
@@ -108,7 +124,7 @@ async def register(
 
     access_token = create_access_token(user.id, user.role)
     refresh_token = create_refresh_token(user.id, token_id)
-    _set_auth_cookies(response, access_token, refresh_token)
+    _set_auth_cookies(response, access_token, refresh_token, _generate_csrf_token())
 
     return AuthResponse(user=UserOut.model_validate(user))
 
@@ -138,7 +154,7 @@ async def login(
 
     access_token = create_access_token(user.id, user.role)
     refresh_token = create_refresh_token(user.id, token_id)
-    _set_auth_cookies(response, access_token, refresh_token)
+    _set_auth_cookies(response, access_token, refresh_token, _generate_csrf_token())
 
     return AuthResponse(user=UserOut.model_validate(user))
 
@@ -184,7 +200,7 @@ async def refresh_tokens(
 
     access_token = create_access_token(user.id, user.role)
     refresh_token = create_refresh_token(user.id, new_token_id)
-    _set_auth_cookies(response, access_token, refresh_token)
+    _set_auth_cookies(response, access_token, refresh_token, _generate_csrf_token())
 
     return AuthResponse(user=UserOut.model_validate(user))
 

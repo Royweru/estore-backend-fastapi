@@ -65,6 +65,42 @@ class Settings(BaseSettings):
     webhook_rate_limit_max_requests: int = 60
     webhook_rate_limit_window_seconds: int = 60
 
+    checkout_pending_expiry_minutes: int = 30
+    checkout_idempotency_ttl_seconds: int = 900
+
+    csrf_enforce: bool = False
+    csrf_cookie_name: str = "csrf_token"
+    csrf_header_name: str = "X-CSRF-Token"
+    csrf_exempt_paths: list[str] = Field(
+        default_factory=lambda: [
+            "/api/v1/auth/login",
+            "/api/v1/auth/register",
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/logout",
+            "/api/v1/payments/webhooks/paystack",
+            "/api/v1/health/live",
+            "/api/v1/health/ready",
+        ]
+    )
+
+    def is_production_like(self) -> bool:
+        return self.app_env.lower() not in {"development", "dev", "local", "test", "testing"}
+
+    def validate_runtime(self) -> None:
+        if self.cookie_samesite == "none" and not self.cookie_secure:
+            raise ValueError("cookie_secure must be true when cookie_samesite is 'none'")
+
+        if not self.is_production_like():
+            return
+
+        weak_secrets = {"", "change-me", "changeme", "secret", "password", "default"}
+        normalized_secret = self.jwt_secret.strip().lower()
+        if normalized_secret in weak_secrets or len(self.jwt_secret.strip()) < 32:
+            raise ValueError("jwt_secret is too weak for non-development environments")
+
+        if "*" in self.cors_origins:
+            raise ValueError("Wildcard cors_origins is not allowed in non-development environments")
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

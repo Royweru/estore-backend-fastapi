@@ -18,7 +18,7 @@ from app.core.errors import (
     validation_exception_handler,
 )
 from app.core.logging import configure_logging
-from app.core.middleware import RequestIDMiddleware
+from app.core.middleware import CSRFMiddleware, RequestIDMiddleware
 from app.db.session import close_db
 
 
@@ -44,6 +44,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    settings.validate_runtime()
 
     app = FastAPI(
         title=settings.app_name,
@@ -60,6 +61,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Request-ID"],
     )
+    app.add_middleware(CSRFMiddleware)
     app.add_middleware(RequestIDMiddleware)
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
